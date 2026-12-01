@@ -240,13 +240,17 @@ jobs:
           OUT="bin/targets/zte/zx279133"
           ls -lh "$OUT" | head -40
           echo "--- dae/daed package check ---"
-          find "$OUT/packages" -name 'dae*.ipk' -o -name 'daed*.ipk' 2>/dev/null | while read f; do ls -lh "$f"; done
+          # ZWRT 25.12 uses apk (not ipk); packages live in bin/packages/<arch>/,
+          # while $OUT/packages holds the target index.
+          find bin/packages "$OUT/packages" -type f \( \
+            -name 'dae*.apk' -o -name 'dae*.ipk' -o \
+            -name 'daed*.apk' -o -name 'daed*.ipk' \) 2>/dev/null | while read f; do ls -lh "$f"; done
           echo "dir=$OUT" >> "$GITHUB_OUTPUT"
           if ! ls "$OUT"/*sg350h*squashfs-sysupgrade.bin >/dev/null 2>&1; then
             echo "[FATAL] SG350H sysupgrade image not found"
             exit 1
           fi
-          if ! find "$OUT/packages" -name 'dae*.ipk' 2>/dev/null | grep -q .; then
+          if ! find bin/packages "$OUT/packages" -type f \( -name 'dae*.apk' -o -name 'dae*.ipk' \) 2>/dev/null | grep -q .; then
             echo "[FATAL] dae package was not built"
             exit 1
           fi
@@ -258,8 +262,12 @@ jobs:
           name: zwrt-sg350h-dae-netopt
           path: |
             bin/targets/zte/zx279133/*sg350h*squashfs-sysupgrade.bin
-            bin/targets/zte/zx279133/packages/dae*.ipk
-            bin/targets/zte/zx279133/packages/daed*.ipk
+            bin/packages/*/dae*.apk
+            bin/packages/*/dae*.ipk
+            bin/packages/*/daed*.apk
+            bin/packages/*/daed*.ipk
+            bin/targets/zte/zx279133/packages/dae*.apk
+            bin/targets/zte/zx279133/packages/daed*.apk
           if-no-files-found: warn
           retention-days: 30
 
