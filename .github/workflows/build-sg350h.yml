@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       enable_dae:
-        description: "Build with dae eBPF transparent proxy + geoip/geosite"
+        description: "Build with dae eBPF transparent proxy + daed dashboard"
         type: boolean
         default: true
       enable_bbr:
@@ -15,6 +15,10 @@ on:
         description: "Enable CONFIG_DEBUG_INFO_BTF (required by dae CO-RE eBPF)"
         type: boolean
         default: true
+      config_check_only:
+        description: "Only verify .config resolves dae correctly (skip compile, ~5 min)"
+        type: boolean
+        default: false
       release_tag:
         description: "Optional: create a GitHub Release with this tag after build"
         type: string
@@ -45,6 +49,7 @@ jobs:
           fetch-depth: 1
 
       - name: Free disk space
+        if: ${{ !inputs.config_check_only }}
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
           df -h .
@@ -65,7 +70,6 @@ jobs:
 
       - name: Enable kernel options for dae and network performance
         env:
-          ENABLE_DAE: ${{ inputs.enable_dae || 'true' }}
           ENABLE_BBR: ${{ inputs.enable_bbr || 'true' }}
           ENABLE_BTF: ${{ inputs.enable_btf || 'true' }}
         run: |
@@ -78,7 +82,6 @@ jobs:
             if ! grep -q '^CONFIG_DEBUG_INFO_BTF=y' "$KCFG"; then
               echo 'CONFIG_DEBUG_INFO_BTF=y' >> "$KCFG"
             fi
-            # pa rule: dae needs BTF from a DWARF-capable toolchain
             sed -i 's/^# CONFIG_DEBUG_INFO_DWARF5 is not set/CONFIG_DEBUG_INFO_DWARF5=y/' "$KCFG" || true
           fi
 
@@ -91,9 +94,7 @@ jobs:
             sed -i 's/^CONFIG_DEFAULT_TCP_CONG="cubic"/CONFIG_DEFAULT_TCP_CONG="bbr"/' "$KCFG"
           fi
 
-          # keep hardware flow offload intact (NPU fast path already in kernel config)
           grep -q '^CONFIG_NF_FLOW_TABLE=y' "$KCFG" && echo "[netopt] NF_FLOW_TABLE hardware offload: OK"
-
           echo "--- effective netopt symbols ---"
           grep -E 'CONFIG_(DEBUG_INFO_BTF|TCP_CONG_BBR|DEFAULT_TCP_CONG|NF_FLOW_TABLE|XDP_SOCKETS|BPF_SYSCALL)=' "$KCFG" || true
 
@@ -102,30 +103,50 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Generate .config (SG350H + dae)
+      - name: Generate .config (SG350H + dae/daed)
         env:
           ENABLE_DAE: ${{ inputs.enable_dae || 'true' }}
         run: |
           set -e
+          # 1) minimal board seed, defconfig to expand all defaults
           cat > .config <<'EOF'
           CONFIG_TARGET_zte=y
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
           EOF
           sed -i 's/^[[:space:]]*//' .config
+          make defconfig
+
+          # 2) force-enable dae stack AFTER defconfig, then let olddefconfig resolve deps
           if [ "$ENABLE_DAE" = "true" ]; then
+            sed -i '/^# CONFIG_PACKAGE_dae/d' .config
+            sed -i '/^CONFIG_PACKAGE_dae=/d' .config
+            sed -i '/^CONFIG_PACKAGE_daed=/d' .config
+            sed -i '/^CONFIG_PACKAGE_luci-app-daed=/d' .config
             cat >> .config <<'EOF'
           CONFIG_PACKAGE_dae=y
-          CONFIG_PACKAGE_dae-geoip=y
-          CONFIG_PACKAGE_dae-geosite=y
+          CONFIG_PACKAGE_daed=y
+          CONFIG_PACKAGE_luci-app-daed=y
           EOF
+            sed -i 's/^[[:space:]]*//' .config
+            make olddefconfig
           fi
-          sed -i 's/^[[:space:]]*//' .config
-          make defconfig
+
+          echo "--- dae config check ---"
+          grep -E '^CONFIG_PACKAGE_(dae|daed|luci-app-daed)(=|$)' .config || true
           echo "--- key config symbols ---"
-          grep -E '^CONFIG_(TARGET_zte_zx279133_DEVICE_star_sg350h|PACKAGE_dae|PACKAGE_kmod-zte-npu|PACKAGE_kmod-zte-fnoffload|PACKAGE_zte-core)=' .config
+          grep -E '^CONFIG_(TARGET_zte_zx279133_DEVICE_star_sg350h|PACKAGE_kmod-zte-npu|PACKAGE_kmod-zte-fnoffload|PACKAGE_zte-core)=' .config
+
+          # fail fast if dae failed to resolve
+          if [ "$ENABLE_DAE" = "true" ] && ! grep -q '^CONFIG_PACKAGE_dae=y' .config; then
+            echo "[FATAL] CONFIG_PACKAGE_dae did not resolve; aborting before wasting compile time"
+            echo "--- dependency diagnostics ---"
+            grep -n -A3 'config PACKAGE_dae$' tmp/.config-package.in | head -12 || true
+            exit 1
+          fi
 
       - name: Cache downloads
+        if: ${{ !inputs.config_check_only }}
         uses: actions/cache@v4
         with:
           path: dl
@@ -133,27 +154,35 @@ jobs:
           restore-keys: zwrt-dl-
 
       - name: Download sources
+        if: ${{ !inputs.config_check_only }}
         run: make download -j8
 
       - name: Compile firmware
+        if: ${{ !inputs.config_check_only }}
         run: |
           make -j$(nproc) || make -j1 V=s
 
       - name: Collect artifacts
+        if: ${{ !inputs.config_check_only }}
         id: artifacts
         run: |
           set -e
           OUT="bin/targets/zte/zx279133"
           ls -lh "$OUT" | head -40
-          echo "--- dae package check ---"
-          find "$OUT/packages" -name 'dae*.ipk' -exec ls -lh {} \; 2>/dev/null || true
+          echo "--- dae/daed package check ---"
+          find "$OUT/packages" -name 'dae*.ipk' -o -name 'daed*.ipk' 2>/dev/null | while read f; do ls -lh "$f"; done
           echo "dir=$OUT" >> "$GITHUB_OUTPUT"
           if ! ls "$OUT"/*sg350h*squashfs-sysupgrade.bin >/dev/null 2>&1; then
             echo "[FATAL] SG350H sysupgrade image not found"
             exit 1
           fi
+          if ! find "$OUT/packages" -name 'dae*.ipk' 2>/dev/null | grep -q .; then
+            echo "[FATAL] dae package was not built"
+            exit 1
+          fi
 
       - name: Upload firmware artifacts
+        if: ${{ !inputs.config_check_only }}
         uses: actions/upload-artifact@v4
         with:
           name: zwrt-sg350h-dae-netopt
@@ -162,11 +191,12 @@ jobs:
             bin/targets/zte/zx279133/*sg350h*initramfs-factory.bin
             bin/targets/zte/zx279133/*sg350h*initramfs.itb
             bin/targets/zte/zx279133/packages/dae*.ipk
+            bin/targets/zte/zx279133/packages/daed*.ipk
           if-no-files-found: warn
           retention-days: 30
 
       - name: Create GitHub Release (optional)
-        if: inputs.release_tag != ''
+        if: ${{ !inputs.config_check_only && inputs.release_tag != '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.release_tag }}
@@ -177,4 +207,4 @@ jobs:
             bin/targets/zte/zx279133/*sg350h*initramfs-factory.bin \
             bin/targets/zte/zx279133/*sg350h*initramfs.itb \
             --title "ZWRT SG350H dae+netopt ($TAG)" \
-            --notes "Automated build: dae 2.1.1 eBPF proxy, geoip/geosite, CONFIG_DEBUG_INFO_BTF, TCP BBR, NPU flow offload retained."
+            --notes "Automated build: dae eBPF proxy + daed dashboard, CONFIG_DEBUG_INFO_BTF, TCP BBR, NPU flow offload retained."
