@@ -117,7 +117,10 @@ jobs:
           sed -i 's/^[[:space:]]*//' .config
           make defconfig
 
-          # 2) force-enable dae stack AFTER defconfig, then let olddefconfig resolve deps
+          # 2) force-enable dae stack AFTER defconfig, then re-run defconfig to resolve deps.
+          # NOTE: this feed has many benign Kconfig self-references (symbol X depends on X).
+          # `make olddefconfig` treats them as fatal and aborts; `make defconfig` tolerates
+          # them and writes .config, so use defconfig for the second pass as well.
           if [ "$ENABLE_DAE" = "true" ]; then
             sed -i '/^# CONFIG_PACKAGE_dae/d' .config
             sed -i '/^CONFIG_PACKAGE_dae=/d' .config
@@ -129,7 +132,7 @@ jobs:
           CONFIG_PACKAGE_luci-app-daed=y
           EOF
             sed -i 's/^[[:space:]]*//' .config
-            make olddefconfig
+            make defconfig
           fi
 
           echo "--- dae config check ---"
