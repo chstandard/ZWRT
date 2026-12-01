@@ -111,13 +111,11 @@ jobs:
           # New ImmortalWrt/OpenWrt uses DEFAULT_* symbols: `config PACKAGE_dae`
           # has `default y if DEFAULT_dae`, so make defconfig only selects the
           # package when CONFIG_DEFAULT_dae=y. Directly writing CONFIG_PACKAGE_dae=y
-          # gets discarded by defconfig. BPF_TOOLCHAIN must not be NONE because
-          # dae hides @HAS_BPF_TOOLCHAIN in its DEPENDS.
+          # gets discarded by defconfig.
           cat > .config <<'EOF'
           CONFIG_TARGET_zte=y
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
-          CONFIG_BPF_TOOLCHAIN_BUILD_LLVM=y
           CONFIG_DEFAULT_dae=y
           CONFIG_DEFAULT_daed=y
           CONFIG_DEFAULT_luci-app-daed=y
@@ -127,6 +125,17 @@ jobs:
           # `make olddefconfig` treats them as fatal; `make defconfig` tolerates them.
           make defconfig
 
+          # BPF toolchain: `choice BPF_TOOLCHAIN` is promptless (prompt only if DEVEL),
+          # so defconfig overrides any seed choice and leaves all USE_LLVM_* unset.
+          # bpf.mk then falls back to LLVM_PATH:=/invalid -> /invalid/clang -> build
+          # fails in package/kernel/bpf-headers. Force host LLVM AFTER defconfig;
+          # Ubuntu 24.04 clang 18 (+ lld/llvm) is installed and satisfies CLANG_MIN_VER=12.
+          sed -i '/^CONFIG_USE_LLVM_HOST=/d; s/^# CONFIG_USE_LLVM_HOST .*/CONFIG_USE_LLVM_HOST=y/' .config
+          grep -q '^CONFIG_USE_LLVM_HOST=y' .config || echo 'CONFIG_USE_LLVM_HOST=y' >> .config
+          # make sure the competing toolchain flags are off so bpf.mk takes the host branch cleanly
+          sed -i 's/^CONFIG_USE_LLVM_BUILD=y/# CONFIG_USE_LLVM_BUILD is not set/' .config
+          sed -i 's/^CONFIG_USE_LLVM_PREBUILT=y/# CONFIG_USE_LLVM_PREBUILT is not set/' .config
+
           echo "--- full dae Kconfig block ---"
           grep -A20 'config PACKAGE_dae$' tmp/.config-package.in | head -25 || true
           echo "--- dae config check ---"
@@ -134,6 +143,9 @@ jobs:
           grep -E '^CONFIG_(PACKAGE_dae|PACKAGE_daed|PACKAGE_luci-app-daed|DEFAULT_dae|DEFAULT_daed|DEFAULT_luci-app-daed)(=|$)' .config || true
           echo "--- BPF toolchain / llvm symbols ---"
           grep -E '^CONFIG_(BPF_TOOLCHAIN|HAS_BPF_TOOLCHAIN|NEED_BPF_TOOLCHAIN|USE_LLVM|HAS_PREBUILT_LLVM)' .config || true
+          echo "--- host clang version (bpf.mk will use these) ---"
+          clang --version | head -1
+          for t in llc llvm-dis opt llvm-strip; do command -v "$t-18" || command -v "$t" || echo "MISSING $t"; done
           echo "--- key config symbols ---"
           grep -E '^CONFIG_(TARGET_zte_zx279133_DEVICE_star_sg350h|PACKAGE_kmod-zte-npu|PACKAGE_kmod-zte-fnoffload|PACKAGE_zte-core)=' .config
 
@@ -158,6 +170,11 @@ jobs:
             echo "[FATAL] CONFIG_PACKAGE_dae did not resolve; aborting before wasting compile time"
             echo "--- dae-related warnings from defconfig ---"
             grep -iE "dae|bpf.toolchain|golang/host|v2ray" /tmp/defconfig.err 2>/dev/null | head -30 || true
+            exit 1
+          fi
+          # guard against the /invalid/clang bpf-headers failure
+          if [ "$ENABLE_DAE" = "true" ] && ! grep -q '^CONFIG_USE_LLVM_HOST=y' .config; then
+            echo "[FATAL] CONFIG_USE_LLVM_HOST not set; bpf-headers will fail with /invalid/clang"
             exit 1
           fi
 
