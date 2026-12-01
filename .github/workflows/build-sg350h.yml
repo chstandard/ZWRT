@@ -108,43 +108,38 @@ jobs:
           ENABLE_DAE: ${{ inputs.enable_dae || 'true' }}
         run: |
           set -e
-          # 1) minimal board seed, defconfig to expand all defaults
+          # Seed includes target + dae stack + explicit BPF toolchain selection.
+          # dae's DEPENDS contains @HAS_BPF_TOOLCHAIN; HAS_BPF_TOOLCHAIN is only y
+          # when the BPF_TOOLCHAIN choice is not NONE. Forcing BUILD_LLVM here makes
+          # the hidden dependency satisfiable so kconfig keeps CONFIG_PACKAGE_dae=y.
           cat > .config <<'EOF'
           CONFIG_TARGET_zte=y
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
-          EOF
-          sed -i 's/^[[:space:]]*//' .config
-          make defconfig
-
-          # 2) force-enable dae stack AFTER defconfig, then re-run defconfig to resolve deps.
-          # NOTE: this feed has many benign Kconfig self-references (symbol X depends on X).
-          # `make olddefconfig` treats them as fatal and aborts; `make defconfig` tolerates
-          # them and writes .config, so use defconfig for the second pass as well.
-          if [ "$ENABLE_DAE" = "true" ]; then
-            sed -i '/^# CONFIG_PACKAGE_dae/d' .config
-            sed -i '/^CONFIG_PACKAGE_dae=/d' .config
-            sed -i '/^CONFIG_PACKAGE_daed=/d' .config
-            sed -i '/^CONFIG_PACKAGE_luci-app-daed=/d' .config
-            cat >> .config <<'EOF'
+          CONFIG_BPF_TOOLCHAIN_BUILD_LLVM=y
           CONFIG_PACKAGE_dae=y
           CONFIG_PACKAGE_daed=y
           CONFIG_PACKAGE_luci-app-daed=y
           EOF
-            sed -i 's/^[[:space:]]*//' .config
-            make defconfig
-          fi
+          sed -i 's/^[[:space:]]*//' .config
+          # NOTE: this feed has benign Kconfig self-references (symbol X depends on X).
+          # `make olddefconfig` treats them as fatal; `make defconfig` tolerates them.
+          make defconfig
 
           echo "--- dae config check ---"
-          grep -E '^CONFIG_PACKAGE_(dae|daed|luci-app-daed)(=|$)' .config || true
+          grep -E '^CONFIG_PACKAGE_(dae|daed|luci-app-daed|v2ray-geoip|v2ray-geosite)(=|$)' .config || true
+          echo "--- BPF toolchain / llvm symbols ---"
+          grep -E '^CONFIG_(BPF_TOOLCHAIN|HAS_BPF_TOOLCHAIN|NEED_BPF_TOOLCHAIN|USE_LLVM|HAS_PREBUILT_LLVM)' .config || true
           echo "--- key config symbols ---"
           grep -E '^CONFIG_(TARGET_zte_zx279133_DEVICE_star_sg350h|PACKAGE_kmod-zte-npu|PACKAGE_kmod-zte-fnoffload|PACKAGE_zte-core)=' .config
 
-          # fail fast if dae failed to resolve
+          # fail fast if dae failed to resolve, with FULL diagnostics this time
           if [ "$ENABLE_DAE" = "true" ] && ! grep -q '^CONFIG_PACKAGE_dae=y' .config; then
             echo "[FATAL] CONFIG_PACKAGE_dae did not resolve; aborting before wasting compile time"
-            echo "--- dependency diagnostics ---"
-            grep -n -A3 'config PACKAGE_dae$' tmp/.config-package.in | head -12 || true
+            echo "--- full dae Kconfig block ---"
+            awk '/^config PACKAGE_dae$/{f=1} f{print} f&&/^$/{exit}' tmp/.config-package.in | head -40 || true
+            echo "--- dae-related warnings from defconfig ---"
+            grep -iE "dae|bpf.toolchain|golang/host|v2ray" /tmp/defconfig.err 2>/dev/null | head -30 || true
             exit 1
           fi
 
