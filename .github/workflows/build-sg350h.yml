@@ -136,6 +136,17 @@ jobs:
           sed -i 's/^CONFIG_USE_LLVM_BUILD=y/# CONFIG_USE_LLVM_BUILD is not set/' .config
           sed -i 's/^CONFIG_USE_LLVM_PREBUILT=y/# CONFIG_USE_LLVM_PREBUILT is not set/' .config
 
+          # dae/daed runtime deps: the `select PACKAGE_kmod-*` chain from `DEFAULT_dae`
+          # does not pull these into .config, so apk image assembly later fails with
+          # "unable to select packages: kmod-sched-bpf (no such package)". Force them here.
+          # All backing kernel symbols are already =m in config-7.3 (NET_CLS_BPF,
+          # NET_ACT_BPF, VETH, XDP_SOCKETS_DIAG), so these kmods will build.
+          for PKG in kmod-sched-bpf kmod-sched-core kmod-veth kmod-xdp-sockets-diag \
+                     daed-geoip daed-geosite v2ray-geoip v2ray-geosite; do
+            sed -i "/^# CONFIG_PACKAGE_${PKG} /d; /^CONFIG_PACKAGE_${PKG}=/d" .config
+            echo "CONFIG_PACKAGE_${PKG}=y" >> .config
+          done
+
           echo "--- full dae Kconfig block ---"
           grep -A20 'config PACKAGE_dae$' tmp/.config-package.in | head -25 || true
           echo "--- dae config check ---"
@@ -176,6 +187,14 @@ jobs:
           if [ "$ENABLE_DAE" = "true" ] && ! grep -q '^CONFIG_USE_LLVM_HOST=y' .config; then
             echo "[FATAL] CONFIG_USE_LLVM_HOST not set; bpf-headers will fail with /invalid/clang"
             exit 1
+          fi
+          # guard against apk image-assembly "unable to select packages"
+          if [ "$ENABLE_DAE" = "true" ]; then
+            for PKG in kmod-sched-bpf kmod-sched-core kmod-veth kmod-xdp-sockets-diag daed-geoip daed-geosite; do
+              grep -q "^CONFIG_PACKAGE_${PKG}=y" .config || { echo "[FATAL] CONFIG_PACKAGE_${PKG} missing; apk will fail"; exit 1; }
+            done
+            echo "--- dae runtime deps forced into .config ---"
+            grep -E '^CONFIG_PACKAGE_(kmod-sched-bpf|kmod-sched-core|kmod-veth|kmod-xdp-sockets-diag|daed-geoip|daed-geosite|v2ray-geoip|v2ray-geosite)=' .config
           fi
 
       - name: Cache downloads
