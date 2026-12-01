@@ -108,36 +108,54 @@ jobs:
           ENABLE_DAE: ${{ inputs.enable_dae || 'true' }}
         run: |
           set -e
-          # Seed includes target + dae stack + explicit BPF toolchain selection.
-          # dae's DEPENDS contains @HAS_BPF_TOOLCHAIN; HAS_BPF_TOOLCHAIN is only y
-          # when the BPF_TOOLCHAIN choice is not NONE. Forcing BUILD_LLVM here makes
-          # the hidden dependency satisfiable so kconfig keeps CONFIG_PACKAGE_dae=y.
+          # New ImmortalWrt/OpenWrt uses DEFAULT_* symbols: `config PACKAGE_dae`
+          # has `default y if DEFAULT_dae`, so make defconfig only selects the
+          # package when CONFIG_DEFAULT_dae=y. Directly writing CONFIG_PACKAGE_dae=y
+          # gets discarded by defconfig. BPF_TOOLCHAIN must not be NONE because
+          # dae hides @HAS_BPF_TOOLCHAIN in its DEPENDS.
           cat > .config <<'EOF'
           CONFIG_TARGET_zte=y
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
           CONFIG_BPF_TOOLCHAIN_BUILD_LLVM=y
-          CONFIG_PACKAGE_dae=y
-          CONFIG_PACKAGE_daed=y
-          CONFIG_PACKAGE_luci-app-daed=y
+          CONFIG_DEFAULT_dae=y
+          CONFIG_DEFAULT_daed=y
+          CONFIG_DEFAULT_luci-app-daed=y
           EOF
           sed -i 's/^[[:space:]]*//' .config
           # NOTE: this feed has benign Kconfig self-references (symbol X depends on X).
           # `make olddefconfig` treats them as fatal; `make defconfig` tolerates them.
           make defconfig
 
+          echo "--- full dae Kconfig block ---"
+          grep -A20 'config PACKAGE_dae$' tmp/.config-package.in | head -25 || true
           echo "--- dae config check ---"
-          grep -E '^CONFIG_PACKAGE_(dae|daed|luci-app-daed|v2ray-geoip|v2ray-geosite)(=|$)' .config || true
+          grep -E '^CONFIG_(DEFAULT_)?PACKAGE_(dae|daed|luci-app-daed|v2ray-geoip|v2ray-geosite)(=|$)' .config || true
+          grep -E '^CONFIG_(PACKAGE_dae|PACKAGE_daed|PACKAGE_luci-app-daed|DEFAULT_dae|DEFAULT_daed|DEFAULT_luci-app-daed)(=|$)' .config || true
           echo "--- BPF toolchain / llvm symbols ---"
           grep -E '^CONFIG_(BPF_TOOLCHAIN|HAS_BPF_TOOLCHAIN|NEED_BPF_TOOLCHAIN|USE_LLVM|HAS_PREBUILT_LLVM)' .config || true
           echo "--- key config symbols ---"
           grep -E '^CONFIG_(TARGET_zte_zx279133_DEVICE_star_sg350h|PACKAGE_kmod-zte-npu|PACKAGE_kmod-zte-fnoffload|PACKAGE_zte-core)=' .config
 
-          # fail fast if dae failed to resolve, with FULL diagnostics this time
+          # fall back: force the package symbols if DEFAULT_* did not select them
+          if [ "$ENABLE_DAE" = "true" ] && ! grep -q '^CONFIG_PACKAGE_dae=y' .config; then
+            echo "[WARN] DEFAULT_* did not select dae; forcing PACKAGE symbols directly"
+            sed -i '/^# CONFIG_PACKAGE_dae /d' .config
+            sed -i '/^CONFIG_PACKAGE_dae=/d' .config
+            sed -i '/^# CONFIG_PACKAGE_daed /d' .config
+            sed -i '/^CONFIG_PACKAGE_daed=/d' .config
+            sed -i '/^# CONFIG_PACKAGE_luci-app-daed /d' .config
+            sed -i '/^CONFIG_PACKAGE_luci-app-daed=/d' .config
+            cat >> .config <<'EOF2'
+          CONFIG_PACKAGE_dae=y
+          CONFIG_PACKAGE_daed=y
+          CONFIG_PACKAGE_luci-app-daed=y
+          EOF2
+            sed -i 's/^[[:space:]]*//' .config
+          fi
+
           if [ "$ENABLE_DAE" = "true" ] && ! grep -q '^CONFIG_PACKAGE_dae=y' .config; then
             echo "[FATAL] CONFIG_PACKAGE_dae did not resolve; aborting before wasting compile time"
-            echo "--- full dae Kconfig block ---"
-            awk '/^config PACKAGE_dae$/{f=1} f{print} f&&/^$/{exit}' tmp/.config-package.in | head -40 || true
             echo "--- dae-related warnings from defconfig ---"
             grep -iE "dae|bpf.toolchain|golang/host|v2ray" /tmp/defconfig.err 2>/dev/null | head -30 || true
             exit 1
