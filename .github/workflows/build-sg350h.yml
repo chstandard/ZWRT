@@ -170,12 +170,17 @@ jobs:
           # defconfig; their deps (uhttpd, ddns-scripts, miniupnpd) are pulled
           # in by Kconfig. miniupnpd-nftables is the DEFAULT_VARIANT that
           # provides the virtual `miniupnpd` package luci-app-upnp depends on.
-          for PKG in luci-app-uhttpd luci-app-ddns luci-app-upnp miniupnpd-nftables luci-app-arpbind; do
+          for PKG in luci-app-uhttpd luci-app-ddns luci-app-upnp miniupnpd-nftables luci-app-arpbind \
+                     libcap-ng libuuid1; do
             sed -i "/^# CONFIG_PACKAGE_${PKG} /d; /^CONFIG_PACKAGE_${PKG}=/d" .config
             echo "CONFIG_PACKAGE_${PKG}=y" >> .config
           done
-          echo "--- extra luci apps ---"
-          grep -E '^CONFIG_PACKAGE_(luci-app-uhttpd|luci-app-ddns|luci-app-upnp|miniupnpd-nftables|luci-app-arpbind)=y' .config
+          # miniupnpd links libcap-ng.so.0 / libuuid.so.1 but its Makefile only
+          # declares them as build deps; forced PACKAGE symbols skip Kconfig's
+          # dependency propagation, so apk mkpkg fails with "missing dependencies
+          # for the following libraries". Force the runtime libs explicitly.
+          echo "--- extra luci apps + miniupnpd runtime libs ---"
+          grep -E '^CONFIG_PACKAGE_(luci-app-uhttpd|luci-app-ddns|luci-app-upnp|miniupnpd-nftables|luci-app-arpbind|libcap-ng|libuuid1)=y' .config
 
           echo "--- full dae Kconfig block ---"
           grep -A20 'config PACKAGE_dae$' tmp/.config-package.in | head -25 || true
@@ -226,6 +231,13 @@ jobs:
             echo "--- dae runtime deps forced into .config ---"
             grep -E '^CONFIG_PACKAGE_(kmod-sched-bpf|kmod-sched-core|kmod-veth|kmod-xdp-sockets-diag|daed-geoip|daed-geosite|v2ray-geoip|v2ray-geosite)=' .config
           fi
+
+          # miniupnpd-nftables links these libs; without them selected apk mkpkg
+          # aborts with "missing dependencies: libcap-ng.so.0 libuuid.so.1".
+          for PKG in libcap-ng libuuid1; do
+            grep -q "^CONFIG_PACKAGE_${PKG}=y" .config || { echo "[FATAL] ${PKG} not selected; miniupnpd apk will fail"; exit 1; }
+          done
+          echo "[OK] miniupnpd runtime libs selected (libcap-ng, libuuid1)"
 
       - name: Cache downloads
         if: ${{ !inputs.config_check_only }}
