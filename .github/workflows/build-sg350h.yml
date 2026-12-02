@@ -165,6 +165,16 @@ jobs:
             echo "CONFIG_PACKAGE_${PKG}=y" >> .config
           done
 
+          # Extra LuCI apps requested for this build. These are ordinary luci
+          # feed packages (not DEFAULT_* gated), so force PACKAGE symbols after
+          # defconfig; their deps (uhttpd, ddns-scripts) are pulled in by Kconfig.
+          for PKG in luci-app-uhttpd luci-app-ddns; do
+            sed -i "/^# CONFIG_PACKAGE_${PKG} /d; /^CONFIG_PACKAGE_${PKG}=/d" .config
+            echo "CONFIG_PACKAGE_${PKG}=y" >> .config
+          done
+          echo "--- extra luci apps ---"
+          grep -E '^CONFIG_PACKAGE_(luci-app-uhttpd|luci-app-ddns)=y' .config
+
           echo "--- full dae Kconfig block ---"
           grep -A20 'config PACKAGE_dae$' tmp/.config-package.in | head -25 || true
           echo "--- dae config check ---"
@@ -254,6 +264,18 @@ jobs:
             echo "[FATAL] dae package was not built"
             exit 1
           fi
+          echo "--- extra luci apps in rootfs ---"
+          # Verify the requested LuCI apps were actually installed into the
+          # target rootfs (apk assembly), not just present in .config.
+          for APP in luci-app-uhttpd luci-app-ddns; do
+            if ! grep -qE "^${APP}[[:space:]]" "$OUT"/*sg350h*.manifest 2>/dev/null; then
+              echo "[FATAL] ${APP} missing from firmware manifest"
+              echo "--- manifest ---"
+              cat "$OUT"/*sg350h*.manifest 2>/dev/null | head -60
+              exit 1
+            fi
+            echo "[OK] ${APP} in firmware"
+          done
 
       - name: Upload firmware artifacts
         if: ${{ !inputs.config_check_only }}
