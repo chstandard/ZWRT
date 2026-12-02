@@ -240,6 +240,21 @@ jobs:
       - name: Compile firmware
         if: ${{ !inputs.config_check_only }}
         run: |
+          # Prism app is injected via the standard OpenWrt `files/` overlay
+          # (copied into rootfs by prepare_rootfs). GitHub contents API stores
+          # every file as 0644, so restore executable bits for scripts/binaries.
+          chmod +x files/etc/init.d/prism files/etc/hotplug.d/firewall/95-prism \
+                   files/etc/uci-defaults/99-prism-ucitrack \
+                   files/usr/libexec/prism/prism-ctl files/usr/libexec/prism/prism-mem \
+                   files/usr/libexec/rpcd/luci.prism
+          # Symlinks cannot be stored through the GitHub contents API; recreate
+          # the init links that the original apk installation would provide.
+          mkdir -p files/etc/rc.d
+          ln -sf ../init.d/prism files/etc/rc.d/S95prism
+          ln -sf ../init.d/prism files/etc/rc.d/K15prism
+          ls -l files/etc/rc.d/ | grep prism
+          echo "--- prism overlay files ---"
+          find files -iname '*prism*' -type f -exec ls -lh {} \;
           make -j$(nproc) || make -j1 V=s
 
       - name: Collect artifacts
@@ -276,6 +291,26 @@ jobs:
             fi
             echo "[OK] ${APP} in firmware"
           done
+
+          echo "--- prism app in rootfs ---"
+          ROOTDIR=$(find build_dir -maxdepth 3 -type f -path '*/root-*/usr/libexec/prism/prism-mem' 2>/dev/null \
+                    | head -1 | sed -E 's#^(.*/root-[^/]+)/usr/libexec/prism/prism-mem$#\1#')
+          echo "rootfs dir: $ROOTDIR"
+          [ -n "$ROOTDIR" ] || { echo "[FATAL] prism-mem not found in any rootfs dir"; exit 1; }
+          for F in /usr/libexec/prism/prism-ctl /usr/libexec/prism/prism-mem \
+                   /usr/libexec/rpcd/luci.prism /etc/init.d/prism \
+                   /etc/config/prism /www/luci-static/resources/view/prism/overview.js; do
+            if [ ! -e "$ROOTDIR$F" ]; then
+              echo "[FATAL] prism file missing from rootfs: $F (rootdir=$ROOTDIR)"
+              exit 1
+            fi
+            echo "[OK] prism $F"
+          done
+          if [ ! -L "$ROOTDIR/etc/rc.d/S95prism" ]; then
+            echo "[FATAL] prism rc.d symlink missing"
+            exit 1
+          fi
+          echo "[OK] prism rc.d S95prism linked"
 
       - name: Upload firmware artifacts
         if: ${{ !inputs.config_check_only }}
