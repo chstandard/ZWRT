@@ -322,8 +322,16 @@ jobs:
           done
 
           echo "--- prism app in rootfs ---"
-          ROOTDIR=$(find build_dir -maxdepth 3 -type f -path '*/root-*/usr/libexec/prism/prism-mem' 2>/dev/null \
-                    | head -1 | sed -E 's#^(.*/root-[^/]+)/usr/libexec/prism/prism-mem$#\1#')
+          # ZWRT's apk image assembly uses build_dir/.../target-dir-* (and
+          # root.orig-*), not the legacy root-* path. Search generically and
+          # prefer the final target-dir copy over the pristine root.orig copy.
+          ROOTDIR=$(find build_dir -type f -path '*/usr/libexec/prism/prism-mem' 2>/dev/null \
+                    | sed -E 's#^(.*)/usr/libexec/prism/prism-mem$#\1#' \
+                    | grep -E '/(target-dir|root\.orig)-' | head -1)
+          if [ -z "$ROOTDIR" ]; then
+            ROOTDIR=$(find build_dir -type f -path '*/usr/libexec/prism/prism-mem' 2>/dev/null \
+                      | sed -E 's#^(.*)/usr/libexec/prism/prism-mem$#\1#' | head -1)
+          fi
           echo "rootfs dir: $ROOTDIR"
           [ -n "$ROOTDIR" ] || { echo "[FATAL] prism-mem not found in any rootfs dir"; exit 1; }
           for F in /usr/libexec/prism/prism-ctl /usr/libexec/prism/prism-mem \
