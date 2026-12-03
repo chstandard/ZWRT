@@ -59,7 +59,7 @@ jobs:
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves ecj fastjar flex gawk gettext \
             gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
             lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
             libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
@@ -74,15 +74,28 @@ jobs:
           ENABLE_BTF: ${{ inputs.enable_btf || 'true' }}
         run: |
           set -e
+          # OpenWrt merges generic config first, then subtarget config. Enable
+          # BTF in BOTH layers; an explicit "not set" in the generic layer can
+          # otherwise win after the subtarget seed is applied.
+          KCFGS="target/linux/generic/config-7.3 target/linux/zte/zx279133/config-7.3"
           KCFG="target/linux/zte/zx279133/config-7.3"
 
           if [ "$ENABLE_BTF" = "true" ]; then
             echo "[netopt] Enabling CONFIG_DEBUG_INFO_BTF for dae CO-RE eBPF"
-            sed -i 's/^# CONFIG_DEBUG_INFO_BTF is not set/CONFIG_DEBUG_INFO_BTF=y/' "$KCFG"
-            if ! grep -q '^CONFIG_DEBUG_INFO_BTF=y' "$KCFG"; then
-              echo 'CONFIG_DEBUG_INFO_BTF=y' >> "$KCFG"
-            fi
-            sed -i 's/^# CONFIG_DEBUG_INFO_DWARF5 is not set/CONFIG_DEBUG_INFO_DWARF5=y/' "$KCFG" || true
+            for KCFG in $KCFGS; do
+              [ -f "$KCFG" ] || continue
+              sed -i 's/^# CONFIG_DEBUG_INFO_BTF is not set/CONFIG_DEBUG_INFO_BTF=y/' "$KCFG"
+              grep -q '^CONFIG_DEBUG_INFO_BTF=y' "$KCFG" || echo 'CONFIG_DEBUG_INFO_BTF=y' >> "$KCFG"
+              # BTF generation via pahole needs DWARF; avoid the conflicting
+              # "toolchain default" choice so DWARF5 is unambiguously selected.
+              sed -i 's/^CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y/# CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT is not set/' "$KCFG"
+              sed -i 's/^# CONFIG_DEBUG_INFO_DWARF5 is not set/CONFIG_DEBUG_INFO_DWARF5=y/' "$KCFG"
+              grep -q '^CONFIG_DEBUG_INFO_DWARF5=y' "$KCFG" || echo 'CONFIG_DEBUG_INFO_DWARF5=y' >> "$KCFG"
+              grep -q '^CONFIG_DEBUG_INFO=y' "$KCFG" || echo 'CONFIG_DEBUG_INFO=y' >> "$KCFG"
+              echo "  $KCFG: $(grep -E '^CONFIG_(DEBUG_INFO|DEBUG_INFO_BTF|DEBUG_INFO_DWARF5)=' "$KCFG" | tr '\n' ' ')"
+            done
+            command -v pahole || { echo "[FATAL] pahole (dwarves) not installed; BTF will be disabled"; exit 1; }
+            pahole --version
           fi
 
           if [ "$ENABLE_BBR" = "true" ]; then
@@ -147,6 +160,8 @@ jobs:
           CONFIG_PACKAGE_luci-app-upnp=y
           CONFIG_PACKAGE_miniupnpd-nftables=y
           CONFIG_PACKAGE_luci-app-arpbind=y
+          CONFIG_PACKAGE_ddns-scripts-aliyun=y
+          CONFIG_PACKAGE_ddns-scripts-cloudflare=y
           CONFIG_PACKAGE_libcap-ng=y
           CONFIG_PACKAGE_libuuid=y
           EOF
@@ -184,14 +199,15 @@ jobs:
           # so catch it here in the ~5 min config check instead of after 1.5 h.
           echo "--- extra luci apps + resolved deps in .config ---"
           # top-level requested apps
-          for PKG in luci-app-uhttpd luci-app-ddns luci-app-upnp miniupnpd-nftables luci-app-arpbind; do
+          for PKG in luci-app-uhttpd luci-app-ddns luci-app-upnp miniupnpd-nftables luci-app-arpbind \
+                     ddns-scripts-aliyun ddns-scripts-cloudflare; do
             grep -q "^CONFIG_PACKAGE_${PKG}=y" .config || { echo "[FATAL] ${PKG} not selected"; exit 1; }
           done
           # transitive deps that apk add requires to exist as built packages
           for PKG in libcap-ng libuuid librt ddns-scripts ddns-scripts-services resolveip uhttpd rpcd-mod-ucode libmnl; do
             grep -q "^CONFIG_PACKAGE_${PKG}=y" .config || { echo "[FATAL] dep ${PKG} not selected (apk add will fail: no such package)"; exit 1; }
           done
-          grep -E '^CONFIG_PACKAGE_(luci-app-uhttpd|luci-app-ddns|luci-app-upnp|miniupnpd-nftables|luci-app-arpbind|libcap-ng|libuuid|librt|ddns-scripts|ddns-scripts-services|resolveip|uhttpd|rpcd-mod-ucode|libmnl)=y' .config
+          grep -E '^CONFIG_PACKAGE_(luci-app-uhttpd|luci-app-ddns|luci-app-upnp|miniupnpd-nftables|luci-app-arpbind|ddns-scripts-aliyun|ddns-scripts-cloudflare|libcap-ng|libuuid|librt|ddns-scripts|ddns-scripts-services|resolveip|uhttpd|rpcd-mod-ucode|libmnl)=y' .config
 
           echo "--- full dae Kconfig block ---"
           grep -A20 'config PACKAGE_dae$' tmp/.config-package.in | head -25 || true
@@ -308,10 +324,18 @@ jobs:
             echo "[FATAL] dae package was not built"
             exit 1
           fi
+          echo "--- kernel BTF check ---"
+          # dae CO-RE loads /sys/kernel/btf/vmlinux at runtime. A missing .BTF
+          # section here is the direct cause of "no BTF found for kernel".
+          VMLINUX=$(find build_dir -type f -name vmlinux -path '*linux-*/vmlinux' 2>/dev/null | head -1)
+          [ -n "$VMLINUX" ] || { echo "[FATAL] built vmlinux not found; cannot verify BTF"; exit 1; }
+          readelf -S "$VMLINUX" | grep -q '\.BTF' || { echo "[FATAL] vmlinux has no .BTF section; dae CO-RE will fail"; exit 1; }
+          echo "[OK] vmlinux contains .BTF section: $VMLINUX"
           echo "--- extra luci apps in rootfs ---"
           # Verify the requested LuCI apps were actually installed into the
           # target rootfs (apk assembly), not just present in .config.
-          for APP in luci-app-uhttpd luci-app-ddns luci-app-upnp miniupnpd-nftables luci-app-arpbind; do
+          for APP in luci-app-uhttpd luci-app-ddns luci-app-upnp miniupnpd-nftables luci-app-arpbind \
+                     ddns-scripts-aliyun ddns-scripts-cloudflare; do
             if ! grep -qE "^${APP}[[:space:]]" "$OUT"/*sg350h*.manifest 2>/dev/null; then
               echo "[FATAL] ${APP} missing from firmware manifest"
               echo "--- manifest ---"
