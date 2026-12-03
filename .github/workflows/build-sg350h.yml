@@ -327,10 +327,26 @@ jobs:
           echo "--- kernel BTF check ---"
           # dae CO-RE loads /sys/kernel/btf/vmlinux at runtime. A missing .BTF
           # section here is the direct cause of "no BTF found for kernel".
-          VMLINUX=$(find build_dir -type f -name vmlinux -path '*linux-*/vmlinux' 2>/dev/null | head -1)
+          # OpenWrt leaves several files named vmlinux in build_dir; some are
+          # compressed images (wrong ELF magic) or intermediate objects. Scan
+          # ALL of them and accept the first real ELF that carries a .BTF
+          # section instead of trusting `head -1` of the find output.
+          VMLINUX=""
+          BTF_OK=""
+          echo "--- candidate vmlinux files ---"
+          while IFS= read -r f; do
+            file -b "$f" | grep -q 'ELF' || { echo "  skip (not ELF): $f"; continue; }
+            if readelf -S "$f" 2>/dev/null | grep -q '\.BTF'; then
+              echo "  [OK] has .BTF: $f"
+              [ -n "$BTF_OK" ] || BTF_OK="$f"
+            else
+              echo "  no .BTF: $f"
+            fi
+            [ -n "$VMLINUX" ] || VMLINUX="$f"
+          done < <(find build_dir -type f -name vmlinux 2>/dev/null)
           [ -n "$VMLINUX" ] || { echo "[FATAL] built vmlinux not found; cannot verify BTF"; exit 1; }
-          readelf -S "$VMLINUX" | grep -q '\.BTF' || { echo "[FATAL] vmlinux has no .BTF section; dae CO-RE will fail"; exit 1; }
-          echo "[OK] vmlinux contains .BTF section: $VMLINUX"
+          [ -n "$BTF_OK" ] || { echo "[FATAL] no vmlinux has .BTF section; dae CO-RE will fail"; exit 1; }
+          echo "[OK] vmlinux contains .BTF section: $BTF_OK"
           echo "--- extra luci apps in rootfs ---"
           # Verify the requested LuCI apps were actually installed into the
           # target rootfs (apk assembly), not just present in .config.
