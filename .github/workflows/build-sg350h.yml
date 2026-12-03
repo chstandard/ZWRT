@@ -147,6 +147,14 @@ jobs:
           CONFIG_TARGET_zte=y
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
+          # BTF for dae CO-RE. Must be set in the TOP-LEVEL .config, not only in
+          # target/linux/*/config-7.3: kernel-defaults.mk appends CONFIG_KERNEL_*
+          # (converted to CONFIG_*) AFTER the config fragments, overriding them.
+          # KERNEL_DEBUG_INFO_REDUCED defaults to y for TARGET_zte (not in the
+          # BTF whitelist) and its dependency would force DEBUG_INFO_BTF off.
+          CONFIG_KERNEL_DEBUG_INFO=y
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+          # CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set
           CONFIG_DEFAULT_dae=y
           CONFIG_DEFAULT_daed=y
           CONFIG_DEFAULT_luci-app-daed=y
@@ -169,6 +177,19 @@ jobs:
           # NOTE: this feed has benign Kconfig self-references (symbol X depends on X).
           # `make olddefconfig` treats them as fatal; `make defconfig` tolerates them.
           make defconfig
+
+          # Early BTF gate: catch a silently-disabled KERNEL_DEBUG_INFO_BTF in
+          # ~5 min instead of after the 1.5h kernel build. If the seed value was
+          # overridden by Kconfig deps, fail fast here.
+          echo "--- top-level BTF symbols after defconfig ---"
+          grep -E '^CONFIG_KERNEL_DEBUG_INFO(_BTF|_REDUCED)?=|is not set' .config | grep 'DEBUG_INFO' || true
+          grep -q '^CONFIG_KERNEL_DEBUG_INFO=y' .config || { echo "[FATAL] KERNEL_DEBUG_INFO not enabled after defconfig"; exit 1; }
+          grep -q '^CONFIG_KERNEL_DEBUG_INFO_BTF=y' .config || { echo "[FATAL] KERNEL_DEBUG_INFO_BTF not enabled after defconfig (check DEBUG_INFO_REDUCED)"; exit 1; }
+          if grep -q '^CONFIG_KERNEL_DEBUG_INFO_REDUCED=y' .config; then
+            echo "[FATAL] KERNEL_DEBUG_INFO_REDUCED=y disables BTF; seed was overridden"
+            exit 1
+          fi
+          echo "[OK] top-level BTF symbols resolved"
 
           # BPF toolchain: `choice BPF_TOOLCHAIN` is promptless (prompt only if DEVEL),
           # so defconfig overrides any seed choice and leaves all USE_LLVM_* unset.
