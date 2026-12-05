@@ -32,6 +32,14 @@ jobs:
           git rev-parse HEAD | tee upstream-commit.txt
           echo "Upstream master commit: $(cat upstream-commit.txt)"
 
+      - name: Fetch A/B control files from build branch
+        run: |
+          git fetch --depth=1 origin build/sg350h-upstream-features
+          git checkout origin/build/sg350h-upstream-features -- ab-test/
+          echo "--- A/B control files ---"
+          find ab-test -type f -print
+          echo "sqm_mode=$(cat ab-test/sqm-mode)"
+
       - name: Prepare daed A/B overlay
         id: prep
         # Reproduce the earlier daed setup: enabled daed with the old wing.db,
