@@ -42,11 +42,23 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (7.3.4 baseline commit 3055d171)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
+          ref: 3055d1710128a36b206d0ac30c31da4eb9a8e504
           fetch-depth: 1
+
+      - name: Restore prism files/ overlay from build branch
+        # 3055d171 (7.3.4 baseline) predates the prism files/ overlay that lives
+        # on the build branch. Fetch just that tree so the injected LuCI app and
+        # binaries survive the baseline checkout. Everything else stays at the
+        # 7.3.4 baseline so the NPU/SQM datapath matches the known-good factory
+        # firmware (plcr_buckets=2028, no experimental_sqm regression).
+        run: |
+          git fetch --depth=1 origin build/sg350h-dae-netopt
+          git checkout origin/build/sg350h-dae-netopt -- files/
+          echo "--- restored files/ overlay ---"
+          find files -type f | head -30
 
       - name: Free disk space
         if: ${{ !inputs.config_check_only }}
@@ -141,7 +153,7 @@ jobs:
           set -e
           # New ImmortalWrt/OpenWrt uses DEFAULT_* symbols: `config PACKAGE_dae`
           # has `default y if DEFAULT_dae`, so make defconfig only selects the
-          # package when CONFIG_DEFAULT_dae=y. Directly writing CONFIG_PACKAGE_dae=y
+          # package when CONFIG_PACKAGE_dae=y. Directly writing CONFIG_PACKAGE_dae=y
           # gets discarded by defconfig.
           cat > .config <<'EOF'
           CONFIG_TARGET_zte=y
@@ -155,9 +167,9 @@ jobs:
           CONFIG_KERNEL_DEBUG_INFO=y
           CONFIG_KERNEL_DEBUG_INFO_BTF=y
           # CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set
-          CONFIG_DEFAULT_dae=y
-          CONFIG_DEFAULT_daed=y
-          CONFIG_DEFAULT_luci-app-daed=y
+          CONFIG_PACKAGE_dae=y
+          CONFIG_PACKAGE_daed=y
+          CONFIG_PACKAGE_luci-app-daed=y
           # Extra apps go into the SEED (before defconfig) so Kconfig resolves
           # their full dependency trees: luci-app-ddns->ddns-scripts->services,
           # libuuid->librt, miniupnpd->libcap-ng/libmnl/libuuid, etc. Writing
@@ -414,7 +426,7 @@ jobs:
         if: ${{ !inputs.config_check_only }}
         uses: actions/upload-artifact@v4
         with:
-          name: zwrt-sg350h-dae-netopt
+          name: zwrt-sg350h-734-baseline
           path: |
             bin/targets/zte/zx279133/*sg350h*squashfs-sysupgrade.bin
             bin/packages/*/dae*.apk
@@ -436,4 +448,4 @@ jobs:
           gh release create "$TAG" \
             bin/targets/zte/zx279133/*sg350h*squashfs-sysupgrade.bin \
             --title "ZWRT SG350H dae+netopt ($TAG)" \
-            --notes "Automated build: dae eBPF proxy + daed dashboard, CONFIG_DEBUG_INFO_BTF, TCP BBR, NPU flow offload retained. initramfs rescue image omitted (exceeds 32 MiB slot)."
+            --notes "7.3.4 baseline (commit 3055d171) + dae/daed, ddns, uhttpd, upnp, arpbind, prism; BTF+BBR; original NPU/SQM datapath preserved. initramfs rescue image omitted."
