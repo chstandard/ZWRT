@@ -1,15 +1,12 @@
 name: Build SG350H daed A/B (upstream master)
 
 on:
-  workflow_dispatch:
-    inputs:
-      sqm_mode:
-        description: "SQM state for this A/B image"
-        type: choice
-        options:
-          - "off"
-          - "on"
-        default: "off"
+  push:
+    branches:
+      - build/sg350h-upstream-features
+    paths:
+      - ".github/workflows/build-sg350h-daed-ab.yml"
+      - "ab-test/sqm-mode"
 
 permissions:
   contents: write
@@ -20,7 +17,7 @@ concurrency:
 
 jobs:
   build:
-    name: Compile daed A/B image (SQM ${{ inputs.sqm_mode }})
+    name: Compile daed A/B image (SQM ${{ steps.prep.outputs.mode }})
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
@@ -36,6 +33,7 @@ jobs:
           echo "Upstream master commit: $(cat upstream-commit.txt)"
 
       - name: Prepare daed A/B overlay
+        id: prep
         # Reproduce the earlier daed setup: enabled daed with the old wing.db,
         # and force exactly one variable (SQM on/off) via uci-defaults.
         run: |
@@ -50,7 +48,9 @@ jobs:
           	option log_maxsize '5'
           EOF
           sed -i 's/^[[:space:]]*//' files/etc/config/daed
-          if [ "${{ inputs.sqm_mode }}" = "on" ]; then SQM=1; else SQM=0; fi
+          SQM_MODE=$(cat ab-test/sqm-mode | tr -d '[:space:]')
+          echo "mode=$SQM_MODE" >> "$GITHUB_OUTPUT"
+          if [ "$SQM_MODE" = "on" ]; then SQM=1; else SQM=0; fi
           cat > files/etc/uci-defaults/99-daed-ab-sqm <<EOF
           #!/bin/sh
           uci set daed.config.enabled='1'
@@ -61,7 +61,7 @@ jobs:
           EOF
           sed -i 's/^[[:space:]]*//' files/etc/uci-defaults/99-daed-ab-sqm
           chmod +x files/etc/uci-defaults/99-daed-ab-sqm
-          echo "A/B mode: sqm_mode=${{ inputs.sqm_mode }} (sqm-npu.enabled=$SQM)"
+          echo "A/B mode: sqm_mode=$SQM_MODE (sqm-npu.enabled=$SQM)"
           find files -type f -print
 
       - name: Free disk space
@@ -179,7 +179,7 @@ jobs:
             grep -q "^CONFIG_PACKAGE_${PKG}=y" .config || { echo "[FATAL] upstream ${PKG} missing"; exit 1; }
           done
           echo "--- A/B mode ---"
-          echo "sqm_mode=${{ inputs.sqm_mode }}"
+          echo "sqm_mode=$(cat ab-test/sqm-mode)"
 
       - name: Cache downloads
         uses: actions/cache@v4
@@ -209,12 +209,12 @@ jobs:
                      miniupnpd-nftables luci-app-arpbind kmod-zte-npu zte-core; do
             grep -qE "^${PKG}[[:space:]]" "$MANIFEST" || { echo "[FATAL] ${PKG} missing in firmware"; exit 1; }
           done
-          echo "[OK] manifest verified for daed A/B sqm=${{ inputs.sqm_mode }}"
+          echo "[OK] manifest verified for daed A/B sqm=$(cat ab-test/sqm-mode)"
 
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: zwrt-sg350h-daed-ab-sqm-${{ inputs.sqm_mode }}
+          name: zwrt-sg350h-daed-ab-sqm-${{ steps.prep.outputs.mode }}
           path: |
             bin/targets/zte/zx279133/*sg350h*squashfs-sysupgrade.bin
             upstream-commit.txt
