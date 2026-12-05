@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   build:
-    name: Compile daed A/B image (SQM ${{ steps.prep.outputs.mode }})
+    name: Compile daed A/B image
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
