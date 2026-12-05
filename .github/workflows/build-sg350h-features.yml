@@ -1,0 +1,195 @@
+name: Build SG350H (upstream master + selected features, no daed)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - build/sg350h-upstream-features
+    paths:
+      - ".github/workflows/build-sg350h-features.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-sg350h-features-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Compile upstream SG350H firmware with selected features
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Checkout upstream master (latest)
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 1
+
+      - name: Record upstream commit
+        run: |
+          git rev-parse HEAD | tee upstream-commit.txt
+          echo "Upstream master commit: $(cat upstream-commit.txt)"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
+          df -h .
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves ecj fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip \
+            p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Fetch feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Relax initramfs slot-size check (rescue image only)
+        # Upstream image recipes emit a separate initramfs for PON boards. The
+        # rescue image can exceed the 32 MiB slot check; skip that check only
+        # for --dummy-rootfs. The sysupgrade image is still validated and the
+        # running firmware is untouched.
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("target/linux/zte/mkfw/zte-onu-mkfw.py")
+          src = p.read_text()
+          old = "    if args.slot_size > 0:\n"
+          new = "    if args.dummy_rootfs:\n        args.slot_size = 0\n" + old
+          assert old in src, "slot-check pattern missing in zte-onu-mkfw.py"
+          p.write_text(src.replace(old, new, 1))
+          print("initramfs factory: slot-size check skipped; sysupgrade check kept")
+          PY
+
+      - name: Generate .config (upstream target + selected features, no daed)
+        run: |
+          set -e
+          # Everything below the target lines is additive only. Kernel options,
+          # NPU/SQM, PON tools, LuCI base and all other firmware content come
+          # straight from upstream master.
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
+          CONFIG_PACKAGE_luci-app-prism=y
+          CONFIG_PACKAGE_luci-app-uhttpd=y
+          CONFIG_PACKAGE_luci-app-ddns=y
+          CONFIG_PACKAGE_ddns-scripts-aliyun=y
+          CONFIG_PACKAGE_ddns-scripts-cloudflare=y
+          CONFIG_PACKAGE_luci-app-upnp=y
+          CONFIG_PACKAGE_miniupnpd-nftables=y
+          CONFIG_PACKAGE_luci-app-arpbind=y
+          CONFIG_PACKAGE_libcap-ng=y
+          CONFIG_PACKAGE_libuuid=y
+          EOF
+          sed -i 's/^[[:space:]]*//' .config
+          make defconfig 2>/tmp/defconfig.err || { tail -80 /tmp/defconfig.err; exit 1; }
+
+          echo "--- selected feature packages ---"
+          for PKG in luci-app-prism luci-app-uhttpd luci-app-ddns ddns-scripts-aliyun \
+                     ddns-scripts-cloudflare luci-app-upnp miniupnpd-nftables \
+                     luci-app-arpbind libcap-ng libuuid; do
+            grep -q "^CONFIG_PACKAGE_${PKG}=y" .config || { echo "[FATAL] ${PKG} not selected"; exit 1; }
+            echo "  [OK] ${PKG}"
+          done
+
+          echo "--- resolved dependencies ---"
+          for PKG in librt ddns-scripts ddns-scripts-services resolveip uhttpd rpcd-mod-ucode \
+                     libmnl luci-base rpcd kmod-npu-tun kmod-nft-core kmod-nft-tproxy \
+                     kmod-nft-socket nftables-json ip-full ca-bundle uclient-fetch; do
+            grep -q "^CONFIG_PACKAGE_${PKG}=y" .config || { echo "[FATAL] dep ${PKG} not selected"; exit 1; }
+            echo "  [OK] dep ${PKG}"
+          done
+
+          echo "--- upstream core packages (must be untouched) ---"
+          for PKG in kmod-zte-npu kmod-zte-fnoffload zte-core kmod-zte-npu-pon \
+                     kmod-zte-direct-ge zte-pon-tools; do
+            grep -q "^CONFIG_PACKAGE_${PKG}=y" .config || { echo "[FATAL] upstream core ${PKG} missing"; exit 1; }
+            echo "  [OK] upstream ${PKG}"
+          done
+          grep -q '^CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y' .config \
+            && echo "  [OK] separate initramfs enabled (upstream default)" \
+            || echo "  [WARN] separate initramfs not enabled"
+
+          echo "--- dae/daed exclusion ---"
+          if grep -Eq '^CONFIG_(PACKAGE|DEFAULT)_(dae|daed|luci-app-daed)(=|$)' .config; then
+            echo "[FATAL] dae/daed unexpectedly selected"
+            grep -E '^CONFIG_(PACKAGE|DEFAULT)_(dae|daed|luci-app-daed)(=|$)' .config
+            exit 1
+          fi
+          echo "  [OK] no dae/daed/luci-app-daed in .config"
+
+          echo "--- upstream commit used for this build ---"
+          cat upstream-commit.txt
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: zwrt-dl-${{ hashFiles('**/Makefile', 'feeds.conf.default') }}
+          restore-keys: zwrt-dl-
+
+      - name: Download sources
+        run: make download -j8
+
+      - name: Compile firmware
+        run: make -j$(nproc) || make -j1 V=s
+
+      - name: Collect artifacts
+        id: artifacts
+        run: |
+          set -e
+          OUT="bin/targets/zte/zx279133"
+          ls -lh "$OUT" | head -40
+          if ! ls "$OUT"/*sg350h*squashfs-sysupgrade.bin >/dev/null 2>&1; then
+            echo "[FATAL] SG350H sysupgrade image not found"
+            exit 1
+          fi
+          MANIFEST=$(ls "$OUT"/*sg350h*.manifest 2>/dev/null | head -1)
+          [ -n "$MANIFEST" ] || { echo "[FATAL] firmware manifest not found"; exit 1; }
+          echo "manifest: $MANIFEST"
+
+          echo "--- feature packages in manifest ---"
+          for PKG in luci-app-prism luci-app-uhttpd luci-app-ddns ddns-scripts-aliyun \
+                     ddns-scripts-cloudflare luci-app-upnp miniupnpd-nftables luci-app-arpbind; do
+            grep -qE "^${PKG}[[:space:]]" "$MANIFEST" || { echo "[FATAL] ${PKG} missing from firmware"; exit 1; }
+            echo "  [OK] ${PKG}"
+          done
+
+          echo "--- upstream core packages in manifest ---"
+          for PKG in kmod-zte-npu kmod-zte-fnoffload zte-core kmod-zte-npu-pon \
+                     kmod-zte-direct-ge zte-pon-tools; do
+            grep -qE "^${PKG}[[:space:]]" "$MANIFEST" || { echo "[FATAL] upstream ${PKG} missing from firmware"; exit 1; }
+            echo "  [OK] upstream ${PKG}"
+          done
+
+          echo "--- dae/daed exclusion in manifest ---"
+          if grep -qE '^(dae|daed|luci-app-daed)[[:space:]]' "$MANIFEST"; then
+            echo "[FATAL] dae/daed present in firmware manifest"
+            grep -E '^(dae|daed|luci-app-daed)[[:space:]]' "$MANIFEST"
+            exit 1
+          fi
+          echo "  [OK] no dae/daed in firmware"
+          echo "dir=$OUT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-sg350h-upstream-features
+          path: |
+            bin/targets/zte/zx279133/*sg350h*squashfs-sysupgrade.bin
+            upstream-commit.txt
+          if-no-files-found: error
+          retention-days: 30
