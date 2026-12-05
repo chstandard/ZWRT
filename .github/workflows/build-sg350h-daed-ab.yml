@@ -1,0 +1,222 @@
+name: Build SG350H daed A/B (upstream master)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sqm_mode:
+        description: "SQM state for this A/B image"
+        type: choice
+        options:
+          - off
+          - on
+        default: off
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-sg350h-daed-ab
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Compile daed A/B image (SQM ${{ inputs.sqm_mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Checkout upstream master (latest)
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 1
+
+      - name: Record upstream commit
+        run: |
+          git rev-parse HEAD | tee upstream-commit.txt
+          echo "Upstream master commit: $(cat upstream-commit.txt)"
+
+      - name: Prepare daed A/B overlay
+        # Reproduce the earlier daed setup: enabled daed with the old wing.db,
+        # and force exactly one variable (SQM on/off) via uci-defaults.
+        run: |
+          set -e
+          mkdir -p files/etc/config files/etc/daed files/etc/uci-defaults
+          cp ab-test/wing.db files/etc/daed/wing.db
+          cat > files/etc/config/daed <<'EOF'
+          config daed 'config'
+          	option enabled '1'
+          	option listen_addr '0.0.0.0:2023'
+          	option log_maxbackups '1'
+          	option log_maxsize '5'
+          EOF
+          sed -i 's/^[[:space:]]*//' files/etc/config/daed
+          if [ "${{ inputs.sqm_mode }}" = "on" ]; then SQM=1; else SQM=0; fi
+          cat > files/etc/uci-defaults/99-daed-ab-sqm <<EOF
+          #!/bin/sh
+          uci set daed.config.enabled='1'
+          uci set sqm-npu.wan.enabled='$SQM'
+          uci commit daed
+          uci commit sqm-npu
+          exit 0
+          EOF
+          sed -i 's/^[[:space:]]*//' files/etc/uci-defaults/99-daed-ab-sqm
+          chmod +x files/etc/uci-defaults/99-daed-ab-sqm
+          echo "A/B mode: sqm_mode=${{ inputs.sqm_mode }} (sqm-npu.enabled=$SQM)"
+          find files -type f -print
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
+          df -h .
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves ecj fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip \
+            p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Enable kernel BTF for daed CO-RE
+        run: |
+          set -e
+          KCFGS="target/linux/generic/config-7.3 target/linux/zte/zx279133/config-7.3"
+          for KCFG in $KCFGS; do
+            [ -f "$KCFG" ] || continue
+            sed -i 's/^# CONFIG_DEBUG_INFO_BTF is not set/CONFIG_DEBUG_INFO_BTF=y/' "$KCFG"
+            grep -q '^CONFIG_DEBUG_INFO_BTF=y' "$KCFG" || echo 'CONFIG_DEBUG_INFO_BTF=y' >> "$KCFG"
+            sed -i 's/^CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y/# CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT is not set/' "$KCFG"
+            sed -i 's/^# CONFIG_DEBUG_INFO_DWARF5 is not set/CONFIG_DEBUG_INFO_DWARF5=y/' "$KCFG"
+            grep -q '^CONFIG_DEBUG_INFO_DWARF5=y' "$KCFG" || echo 'CONFIG_DEBUG_INFO_DWARF5=y' >> "$KCFG"
+            grep -q '^CONFIG_DEBUG_INFO=y' "$KCFG" || echo 'CONFIG_DEBUG_INFO=y' >> "$KCFG"
+          done
+          command -v pahole || { echo "[FATAL] pahole not installed"; exit 1; }
+          pahole --version
+
+      - name: Fetch feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Relax initramfs slot-size check (rescue image only)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("target/linux/zte/mkfw/zte-onu-mkfw.py")
+          src = p.read_text()
+          old = "    if args.slot_size > 0:\n"
+          new = "    if args.dummy_rootfs:\n        args.slot_size = 0\n" + old
+          assert old in src, "slot-check pattern missing"
+          p.write_text(src.replace(old, new, 1))
+          print("initramfs factory: slot-size check skipped; sysupgrade check kept")
+          PY
+
+      - name: Generate .config (upstream + features + daed)
+        run: |
+          set -e
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
+          CONFIG_KERNEL_DEBUG_INFO=y
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+          # CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set
+          CONFIG_PACKAGE_dae=y
+          CONFIG_PACKAGE_daed=y
+          CONFIG_PACKAGE_luci-app-daed=y
+          CONFIG_PACKAGE_luci-app-prism=y
+          CONFIG_PACKAGE_luci-app-uhttpd=y
+          CONFIG_PACKAGE_luci-app-ddns=y
+          CONFIG_PACKAGE_ddns-scripts-aliyun=y
+          CONFIG_PACKAGE_ddns-scripts-cloudflare=y
+          CONFIG_PACKAGE_luci-app-upnp=y
+          CONFIG_PACKAGE_miniupnpd-nftables=y
+          CONFIG_PACKAGE_luci-app-arpbind=y
+          CONFIG_PACKAGE_libcap-ng=y
+          CONFIG_PACKAGE_libuuid=y
+          EOF
+          sed -i 's/^[[:space:]]*//' .config
+          make defconfig 2>/tmp/defconfig.err || { tail -80 /tmp/defconfig.err; exit 1; }
+
+          echo "--- BTF gate ---"
+          grep -q '^CONFIG_KERNEL_DEBUG_INFO=y' .config || { echo "[FATAL] KERNEL_DEBUG_INFO off"; exit 1; }
+          grep -q '^CONFIG_KERNEL_DEBUG_INFO_BTF=y' .config || { echo "[FATAL] KERNEL_DEBUG_INFO_BTF off"; exit 1; }
+          if grep -q '^CONFIG_KERNEL_DEBUG_INFO_REDUCED=y' .config; then
+            echo "[FATAL] KERNEL_DEBUG_INFO_REDUCED=y disables BTF"; exit 1
+          fi
+
+          # bpf.mk otherwise falls back to /invalid/clang (promptless choice).
+          sed -i '/^CONFIG_USE_LLVM_HOST=/d; s/^# CONFIG_USE_LLVM_HOST .*/CONFIG_USE_LLVM_HOST=y/' .config
+          grep -q '^CONFIG_USE_LLVM_HOST=y' .config || echo 'CONFIG_USE_LLVM_HOST=y' >> .config
+          sed -i 's/^CONFIG_USE_LLVM_BUILD=y/# CONFIG_USE_LLVM_BUILD is not set/' .config
+          sed -i 's/^CONFIG_USE_LLVM_PREBUILT=y/# CONFIG_USE_LLVM_PREBUILT is not set/' .config
+
+          for PKG in kmod-sched-bpf kmod-sched-core kmod-veth kmod-xdp-sockets-diag \
+                     daed-geoip daed-geosite v2ray-geoip v2ray-geosite; do
+            sed -i "/^# CONFIG_PACKAGE_${PKG} /d; /^CONFIG_PACKAGE_${PKG}=/d" .config
+            echo "CONFIG_PACKAGE_${PKG}=y" >> .config
+          done
+
+          echo "--- daed packages ---"
+          for PKG in dae daed luci-app-daed daed-geoip daed-geosite; do
+            grep -q "^CONFIG_PACKAGE_${PKG}=y" .config || { echo "[FATAL] ${PKG} not selected"; exit 1; }
+            echo "  [OK] ${PKG}"
+          done
+          echo "--- feature packages ---"
+          for PKG in luci-app-prism luci-app-uhttpd luci-app-ddns ddns-scripts-aliyun \
+                     ddns-scripts-cloudflare luci-app-upnp miniupnpd-nftables luci-app-arpbind; do
+            grep -q "^CONFIG_PACKAGE_${PKG}=y" .config || { echo "[FATAL] ${PKG} not selected"; exit 1; }
+          done
+          echo "--- upstream core packages ---"
+          for PKG in kmod-zte-npu kmod-zte-fnoffload zte-core kmod-zte-npu-pon \
+                     kmod-zte-direct-ge zte-pon-tools; do
+            grep -q "^CONFIG_PACKAGE_${PKG}=y" .config || { echo "[FATAL] upstream ${PKG} missing"; exit 1; }
+          done
+          echo "--- A/B mode ---"
+          echo "sqm_mode=${{ inputs.sqm_mode }}"
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: zwrt-dl-${{ hashFiles('**/Makefile', 'feeds.conf.default') }}
+          restore-keys: zwrt-dl-
+
+      - name: Download sources
+        run: make download -j8
+
+      - name: Compile firmware
+        run: |
+          chmod +x files/etc/uci-defaults/99-daed-ab-sqm
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect artifacts
+        run: |
+          set -e
+          OUT="bin/targets/zte/zx279133"
+          ls -lh "$OUT" | head -40
+          ls "$OUT"/*sg350h*squashfs-sysupgrade.bin >/dev/null 2>&1 || { echo "[FATAL] no sysupgrade image"; exit 1; }
+          MANIFEST=$(ls "$OUT"/*sg350h*.manifest 2>/dev/null | head -1)
+          [ -n "$MANIFEST" ] || { echo "[FATAL] no manifest"; exit 1; }
+          for PKG in dae daed luci-app-daed luci-app-prism luci-app-uhttpd luci-app-ddns \
+                     ddns-scripts-aliyun ddns-scripts-cloudflare luci-app-upnp \
+                     miniupnpd-nftables luci-app-arpbind kmod-zte-npu zte-core; do
+            grep -qE "^${PKG}[[:space:]]" "$MANIFEST" || { echo "[FATAL] ${PKG} missing in firmware"; exit 1; }
+          done
+          echo "[OK] manifest verified for daed A/B sqm=${{ inputs.sqm_mode }}"
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-sg350h-daed-ab-sqm-${{ inputs.sqm_mode }}
+          path: |
+            bin/targets/zte/zx279133/*sg350h*squashfs-sysupgrade.bin
+            upstream-commit.txt
+          if-no-files-found: error
+          retention-days: 30
